@@ -581,27 +581,41 @@ fn guest_memory_from_uffd(
     let (guest_memory, backend_mappings) =
         create_guest_memory(mem_state, track_dirty_pages, huge_pages)?;
 
-    let mut uffd_builder = UffdBuilder::new();
+    let create_uffd = |features: FeatureFlags| {
+        let mut uffd_builder = UffdBuilder::new();
+        uffd_builder.require_features(features);
+        uffd_builder
+            .close_on_exec(true)
+            .non_blocking(true)
+            .user_mode_only(false)
+            .create()
+    };
 
-    // We only make use of this if balloon devices are present, but we can enable it unconditionally
-    // because the only place the kernel checks this is in a hook from madvise, e.g. it doesn't
-    // actively change the behavior of UFFD, only passively. Without balloon devices
-    // we never call madvise anyway, so no need to put this into a conditional.
-    uffd_builder.require_features(FeatureFlags::EVENT_REMOVE);
-
-    let uffd = uffd_builder
-        .close_on_exec(true)
-        .non_blocking(true)
-        .user_mode_only(false)
-        .create()
-        .map_err(GuestMemoryFromUffdError::Create)?;
+    // We only make use of EVENT_REMOVE if balloon devices are present, but we can enable it
+    // unconditionally because the only place the kernel checks this is in a hook from madvise,
+    // e.g. it doesn't actively change the behavior of UFFD, only passively. Without balloon
+    // devices we never call madvise anyway, so no need to put this into a conditional.
+    //
+    // UFFD_FEATURE_WP_ASYNC (Linux 6.7): a page that the handler puts in place write-protected
+    // loses that protection in the kernel at the first write, and no message is sent for it.
+    // The handler can use it so that pages which the guest only reads after the restore are
+    // not mapped writable by KVM, and so do not show up in the dirty log. Ask for it, and do
+    // without it on a kernel that does not have it. The handshake says which one it is.
+    let wp_async_feature = FeatureFlags::from_bits_retain(1 << 15);
+    let (uffd, wp_async) = match create_uffd(FeatureFlags::EVENT_REMOVE | wp_async_feature) {
+        Ok(uffd) => (uffd, true),
+        Err(_) => (
+            create_uffd(FeatureFlags::EVENT_REMOVE).map_err(GuestMemoryFromUffdError::Create)?,
+            false,
+        ),
+    };
 
     for mem_region in guest_memory.iter() {
         uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
             .map_err(GuestMemoryFromUffdError::Register)?;
     }
 
-    send_uffd_handshake(mem_uds_path, &backend_mappings, &uffd)?;
+    send_uffd_handshake(mem_uds_path, &backend_mappings, &uffd, wp_async)?;
 
     Ok((guest_memory, Some(uffd)))
 }
@@ -633,10 +647,18 @@ fn send_uffd_handshake(
     mem_uds_path: &Path,
     backend_mappings: &[GuestRegionUffdMapping],
     uffd: &impl AsRawFd,
+    wp_async: bool,
 ) -> Result<(), GuestMemoryFromUffdError> {
     // This is safe to unwrap() because we control the contents of the vector
     // (i.e GuestRegionUffdMapping entries).
     let backend_mappings = serde_json::to_string(backend_mappings).unwrap();
+    // Without UFFD_FEATURE_WP_ASYNC the message is the list of mappings, as always. With it,
+    // the list is wrapped in an object that says so.
+    let backend_mappings = if wp_async {
+        format!("{{\"wp_async\":true,\"mappings\":{backend_mappings}}}")
+    } else {
+        backend_mappings
+    };
 
     let socket = UnixStream::connect(mem_uds_path)?;
     socket.send_with_fd(
@@ -856,7 +878,7 @@ mod tests {
 
         let listener = UnixListener::bind(uds_path).expect("Cannot bind to socket path");
 
-        send_uffd_handshake(uds_path, &uffd_regions, &std::io::stdin()).unwrap();
+        send_uffd_handshake(uds_path, &uffd_regions, &std::io::stdin(), false).unwrap();
 
         let (stream, _) = listener.accept().expect("Cannot listen on UDS socket");
 
