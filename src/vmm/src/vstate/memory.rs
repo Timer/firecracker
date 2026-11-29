@@ -773,6 +773,14 @@ impl GuestRegionMmapExt {
             ));
         }
 
+        // A discarded range reads as zeroes from now on. Count it as written, so that whoever
+        // keeps a copy of guest memory (a diff snapshot, a migration) replaces the old content
+        // of these pages. This runs on the thread that also serves reads of the dirty page
+        // set, so no read of the set can come between this mark and the discard below.
+        if let Ok(slice) = self.inner.get_slice(caddr, len) {
+            slice.bitmap().mark_dirty(0, len);
+        }
+
         match (self.inner.file_offset(), self.inner.flags()) {
             // If and only if we are resuming from a snapshot file, we have a file and it's mapped
             // private
