@@ -591,6 +591,21 @@ impl KvmVm {
             .collect()
     }
 
+    /// Switches KVM's dirty log on for every plugged memory slot, if the microVM was started
+    /// with the log on demand and nobody has asked for it yet (see
+    /// `memory::kvm_dirty_log_in_use`). Only the flags of the slots change, which KVM allows
+    /// while the guest runs.
+    pub(crate) fn start_dirty_log(&self) -> Result<(), VmError> {
+        if crate::vstate::memory::kvm_dirty_log_in_use() {
+            return Ok(());
+        }
+        crate::vstate::memory::start_kvm_dirty_log();
+        self.guest_memory()
+            .iter()
+            .flat_map(|region| region.plugged_slots())
+            .try_for_each(|mem_slot| self.set_user_memory_region((&mem_slot).into()))
+    }
+
     /// Writes the set of guest pages that were written since this set was last read to `path`,
     /// and resets the set. The microVM may be running: the caller reads the pages themselves
     /// afterwards, and a page that changes during that read is in the next set.
@@ -605,6 +620,8 @@ impl KvmVm {
         const MAGIC: u64 = 0x3159_5452_4944_4346; // "FCDIRTY1"
         let page_size = host_page_size();
 
+        // With the log on demand, this is where it starts.
+        self.start_dirty_log()?;
         // KVM returns its log, clears it and write-protects the pages again in one step.
         let kvm_bitmap = self.get_dirty_bitmap()?;
 

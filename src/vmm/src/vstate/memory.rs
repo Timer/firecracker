@@ -11,7 +11,8 @@ use std::io;
 use std::io::SeekFrom;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bitvec::vec::BitVec;
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
@@ -420,9 +421,38 @@ pub struct GuestMemorySlot<'a> {
     pub(crate) slice: VolatileSlice<'a, BS<'a, Option<AtomicBitmap>>>,
 }
 
+/// Set once KVM's dirty log is in use for a microVM that asked for it on demand.
+static KVM_DIRTY_LOG_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether KVM's dirty log waits for the first read of the dirty page set.
+///
+/// With `FC_DIRTY_LOG_ON_DEMAND=1` in the environment, a microVM with dirty page tracking keeps
+/// Firecracker's own record of the pages that it writes itself (device emulation) from the
+/// start, but its memory slots are registered without `KVM_MEM_LOG_DIRTY_PAGES`. KVM's log is
+/// switched on by the first read of the dirty page set (`SnapshotType::DirtyPages`). Until then
+/// the guest pays nothing for tracking: KVM may map its memory with huge pages, and no write
+/// is trapped. The first read of the set is only good as the start of a full copy of memory:
+/// what the guest wrote before it is in no set.
+fn dirty_log_on_demand() -> bool {
+    static ON_DEMAND: OnceLock<bool> = OnceLock::new();
+    *ON_DEMAND.get_or_init(|| {
+        std::env::var_os("FC_DIRTY_LOG_ON_DEMAND").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether memory slots are registered with KVM's dirty log switched on.
+pub(crate) fn kvm_dirty_log_in_use() -> bool {
+    !dirty_log_on_demand() || KVM_DIRTY_LOG_STARTED.load(Ordering::Relaxed)
+}
+
+/// Records that KVM's dirty log is in use from now on (see [`dirty_log_on_demand`]).
+pub(crate) fn start_kvm_dirty_log() {
+    KVM_DIRTY_LOG_STARTED.store(true, Ordering::Relaxed);
+}
+
 impl From<&GuestMemorySlot<'_>> for kvm_userspace_memory_region {
     fn from(mem_slot: &GuestMemorySlot) -> Self {
-        let flags = if mem_slot.slice.bitmap().is_some() {
+        let flags = if mem_slot.slice.bitmap().is_some() && kvm_dirty_log_in_use() {
             KVM_MEM_LOG_DIRTY_PAGES
         } else {
             0
