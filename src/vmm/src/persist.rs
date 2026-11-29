@@ -551,9 +551,23 @@ fn guest_memory_from_file(
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
-    let mem_file = File::open(mem_file_path)?;
-    let guest_mem =
-        memory::snapshot_file(mem_file, mem_state.regions(), track_dirty_pages, huge_pages)?;
+    // See `memory::shared_memory_file`: the file's pages become the guest's memory.
+    let (mem_file, mmap_flags) = if memory::shared_memory_file() {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mem_file_path)?;
+        (file, libc::MAP_SHARED)
+    } else {
+        (File::open(mem_file_path)?, libc::MAP_PRIVATE)
+    };
+    let guest_mem = memory::snapshot_file_mapped(
+        mem_file,
+        mem_state.regions(),
+        track_dirty_pages,
+        huge_pages,
+        mmap_flags,
+    )?;
     Ok(guest_mem)
 }
 

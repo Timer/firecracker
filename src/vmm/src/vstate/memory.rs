@@ -440,6 +440,19 @@ fn dirty_log_on_demand() -> bool {
     })
 }
 
+/// Whether the memory file of a snapshot is mapped shared at restore.
+///
+/// With `FC_SHARED_MEMORY_FILE=1` in the environment, a restore from a memory file maps the
+/// file shared and writable, not private. The pages of the file are then the guest's memory:
+/// a page that the guest writes is not copied, and the guest's writes go to the file. This is
+/// for a memory file that was made for this one restore, on a file system that lives in RAM
+/// (for example, the destination of a migration). A file that must stay as it is cannot be
+/// used this way.
+pub(crate) fn shared_memory_file() -> bool {
+    static SHARED: OnceLock<bool> = OnceLock::new();
+    *SHARED.get_or_init(|| std::env::var_os("FC_SHARED_MEMORY_FILE").is_some_and(|v| v == "1"))
+}
+
 /// Whether memory slots are registered with KVM's dirty log switched on.
 pub(crate) fn kvm_dirty_log_in_use() -> bool {
     !dirty_log_on_demand() || KVM_DIRTY_LOG_STARTED.load(Ordering::Relaxed)
@@ -849,6 +862,22 @@ impl GuestRegionMmapExt {
                 }
                 Ok(())
             }
+            // A memory file that was restored shared (see `shared_memory_file`): the pages
+            // belong to the file, so the range is removed from the file. MADV_DONTNEED would
+            // only drop this process's mappings of them, and the guest would find its old
+            // content again.
+            (Some(_), flags) if flags & libc::MAP_SHARED != 0 && shared_memory_file() => {
+                let host_addr = self.get_host_address(caddr)?;
+                // SAFETY: The address and length are known to be valid.
+                let ret = unsafe { libc::madvise(host_addr.cast(), len, libc::MADV_REMOVE) };
+                if ret < 0 {
+                    let os_error = std::io::Error::last_os_error();
+                    error!("discard_range: madvise(MADV_REMOVE) failed: {:?}", os_error);
+                    Err(GuestMemoryError::IOError(os_error))
+                } else {
+                    Ok(())
+                }
+            }
             // Match either the case of an anonymous mapping, or the case
             // of a shared file mapping.
             // TODO: madvise(MADV_DONTNEED) doesn't actually work with memfd
@@ -1005,6 +1034,24 @@ pub fn snapshot_file(
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+    snapshot_file_mapped(
+        file,
+        regions,
+        track_dirty_pages,
+        huge_pages,
+        libc::MAP_PRIVATE,
+    )
+}
+
+/// As [`snapshot_file`], with the choice of how the file is mapped: `libc::MAP_PRIVATE`, or
+/// `libc::MAP_SHARED` for a file that was opened for writing (see [`shared_memory_file`]).
+pub fn snapshot_file_mapped(
+    file: File,
+    regions: impl Iterator<Item = (GuestAddress, usize)>,
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+    mmap_flags: libc::c_int,
+) -> Result<Vec<GuestRegionMmap>, MemoryError> {
     let regions: Vec<_> = regions.collect();
     let memory_size = regions
         .iter()
@@ -1020,7 +1067,7 @@ pub fn snapshot_file(
 
     create(
         regions.into_iter(),
-        libc::MAP_PRIVATE,
+        mmap_flags,
         Some(file),
         track_dirty_pages,
         huge_pages.madvise_flags(),
