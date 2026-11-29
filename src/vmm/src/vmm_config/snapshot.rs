@@ -20,6 +20,13 @@ pub enum SnapshotType {
     /// Full snapshot.
     #[default]
     Full,
+    /// Only the microVM state is saved. Guest memory is not written: the
+    /// caller is expected to hold guest memory by other means.
+    StateOnly,
+    /// No state is saved. The set of guest pages written since this set was
+    /// last read is written to the memory file path, and the set is reset.
+    /// The microVM does not have to be paused.
+    DirtyPages,
 }
 
 /// Specifies the method through which guest memory will get populated when

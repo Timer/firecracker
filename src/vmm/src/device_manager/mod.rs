@@ -388,6 +388,16 @@ impl DeviceManager {
         self.for_each_virtio_device_mut(|_, device| device.kick());
     }
 
+    /// Give the receive buffers that net devices took from their queues ahead of time back
+    /// to the queues (what `prepare_save` does before a snapshot).
+    pub fn requeue_net_rx_buffers(&self) {
+        self.for_each_virtio_device_mut(|device_type, device| {
+            if matches!(device_type, VirtioDeviceType::Net) && device.is_activated() {
+                device.prepare_save();
+            }
+        });
+    }
+
     /// Mark queue memory dirty for activated VirtIO devices
     pub fn mark_virtio_queue_memory_dirty(&self, mem: &GuestMemoryMmap) {
         self.for_each_virtio_device_mut(|_, device| {

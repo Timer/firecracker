@@ -37,7 +37,9 @@ use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, SnapshotType,
+};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
     self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemoryError,
@@ -171,26 +173,44 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
-    let microvm_state = vmm
-        .save_state(vm_info)
-        .map_err(CreateSnapshotError::MicrovmState)?;
+    // A read of the dirty page set saves no state, so it needs no pause.
+    if params.snapshot_type != SnapshotType::DirtyPages {
+        let microvm_state = vmm
+            .save_state(vm_info)
+            .map_err(CreateSnapshotError::MicrovmState)?;
 
-    snapshot_state_to_file(
-        &microvm_state,
-        &params.snapshot_path,
-        params.sync_snapshot_files,
-    )?;
+        snapshot_state_to_file(
+            &microvm_state,
+            &params.snapshot_path,
+            params.sync_snapshot_files,
+        )?;
+    }
+
+    // A state-only snapshot leaves guest memory and its dirty state alone.
+    if params.snapshot_type == SnapshotType::StateOnly {
+        return Ok(());
+    }
 
     let kvm_vm = vmm.vm.as_kvm().ok_or_else(|| {
         CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(
             "snapshot requires KVM".into(),
         ))
     })?;
-    kvm_vm.snapshot_memory_to_file(
-        &params.mem_file_path,
-        params.snapshot_type,
-        params.sync_snapshot_files,
-    )?;
+    if params.snapshot_type == SnapshotType::DirtyPages {
+        // A net device's receive buffers are marked dirty when the device takes them from
+        // the queue, not when a packet is written into them later. A buffer that was taken
+        // before this read of the set and is filled after it would be in no later set. So
+        // the buffers go back to the queue first: they are taken, and marked, again when a
+        // packet arrives.
+        vmm.device_manager.requeue_net_rx_buffers();
+        kvm_vm.dirty_pages_to_file(&params.mem_file_path)?;
+    } else {
+        kvm_vm.snapshot_memory_to_file(
+            &params.mem_file_path,
+            params.snapshot_type,
+            params.sync_snapshot_files,
+        )?;
+    }
 
     // We need to mark queues as dirty again for all activated devices. The reason we
     // do it here is that we don't mark pages as dirty during runtime

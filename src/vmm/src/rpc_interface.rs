@@ -952,6 +952,13 @@ impl RuntimeApiController {
                     elapsed_time_us
                 );
             }
+            SnapshotType::StateOnly | SnapshotType::DirtyPages => {
+                info!(
+                    "'create {:?} snapshot' VMM action took {} us.",
+                    create_params.snapshot_type,
+                    get_time_us(ClockType::Monotonic) - create_start_us
+                );
+            }
         }
         Ok(VmmData::Empty)
     }

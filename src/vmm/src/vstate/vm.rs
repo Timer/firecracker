@@ -591,6 +591,94 @@ impl KvmVm {
             .collect()
     }
 
+    /// Writes the set of guest pages that were written since this set was last read to `path`,
+    /// and resets the set. The microVM may be running: the caller reads the pages themselves
+    /// afterwards, and a page that changes during that read is in the next set.
+    ///
+    /// The file is a sequence of little-endian 64-bit words: a magic number, the page size, the
+    /// number of memory slots; then for each slot its offset in a memory file, its length, its
+    /// address in this process, and 1 if it is plugged; then the number of bitmap words and the
+    /// bitmap. Bit `i` of the bitmap is set if page `i` of a memory file is in the set.
+    pub(crate) fn dirty_pages_to_file(&self, path: &Path) -> Result<(), CreateSnapshotError> {
+        use self::CreateSnapshotError::*;
+
+        const MAGIC: u64 = 0x3159_5452_4944_4346; // "FCDIRTY1"
+        let page_size = host_page_size();
+
+        // KVM returns its log, clears it and write-protects the pages again in one step.
+        let kvm_bitmap = self.get_dirty_bitmap()?;
+
+        let mut slots: Vec<u64> = Vec::new();
+        let mut words: Vec<u64> = Vec::new();
+        // Offset of the current slot in a memory file.
+        let mut offset: usize = 0;
+        for region in self.guest_memory().iter() {
+            // The pages that this process wrote itself (device emulation), for the whole
+            // region. Each word is read and reset in one atomic step.
+            let own_words: Vec<u64> = match (**region).bitmap() {
+                Some(bitmap) => bitmap.get_and_reset(),
+                None => Vec::new(),
+            };
+            // Page number of the current slot inside its region.
+            let mut region_page: usize = 0;
+            for (mem_slot, plugged) in region.slots() {
+                let len = mem_slot.slice.len();
+                let first_page = offset / page_size;
+                let pages = len / page_size;
+                words.resize((first_page + pages).div_ceil(64), 0);
+                slots.push(offset as u64);
+                slots.push(len as u64);
+                slots.push(mem_slot.slice.ptr_guard_mut().as_ptr() as u64);
+                slots.push(u64::from(plugged));
+                if plugged {
+                    let kvm = kvm_bitmap.get(&mem_slot.slot);
+                    if first_page % 64 == 0 && region_page % 64 == 0 {
+                        // The common case: 64 pages at a time.
+                        for w in 0..pages.div_ceil(64) {
+                            let mut v = kvm.and_then(|b| b.get(w)).copied().unwrap_or(0)
+                                | own_words.get(region_page / 64 + w).copied().unwrap_or(0);
+                            // Bits after the last page of the slot do not belong to it.
+                            let valid = pages - w * 64;
+                            if valid < 64 {
+                                v &= (1u64 << valid) - 1;
+                            }
+                            words[first_page / 64 + w] |= v;
+                        }
+                    } else {
+                        for page in 0..pages {
+                            let kvm_dirty = kvm
+                                .and_then(|b| b.get(page / 64))
+                                .is_some_and(|w| (w >> (page % 64)) & 1 != 0);
+                            let rp = region_page + page;
+                            let own_dirty = own_words
+                                .get(rp / 64)
+                                .is_some_and(|w| (w >> (rp % 64)) & 1 != 0);
+                            if kvm_dirty || own_dirty {
+                                let i = first_page + page;
+                                words[i / 64] |= 1u64 << (i % 64);
+                            }
+                        }
+                    }
+                }
+                offset += len;
+                region_page += pages;
+            }
+        }
+
+        let mut out: Vec<u8> = Vec::with_capacity((4 + slots.len() + words.len()) * 8);
+        let nslots = (slots.len() / 4) as u64;
+        for word in [MAGIC, page_size as u64, nslots]
+            .iter()
+            .chain(slots.iter())
+            .chain([words.len() as u64].iter())
+            .chain(words.iter())
+        {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        std::fs::write(path, &out).map_err(|err| MemoryBackingFile("write", err))?;
+        Ok(())
+    }
+
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
     /// `mem_file_path`.
     ///
@@ -652,6 +740,9 @@ impl KvmVm {
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();
             }
+            // These types write no guest memory; `create_snapshot` does not call this
+            // function for them.
+            SnapshotType::StateOnly | SnapshotType::DirtyPages => {}
         };
 
         file.flush()
